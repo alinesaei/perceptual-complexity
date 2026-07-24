@@ -1,0 +1,21 @@
+audio:
+  sample_rate: 24000        # MERT-native; AST features resampled to 16k internally
+  window_seconds: 10.24
+  hop_seconds: 10.24        # non-overlapping windows
+
+dsp:
+  n_fft: 2048
+  hop_length: 512
+
+train:
+  batch_size: 8
+  lr: 1.0e-5
+  epochs: 15
+  weight_decay: 0.01
+  targets: [pulse_clarity, event_density, spectral_flatness]
+  normalize_targets: true   # z-score per descriptor over training set
+
+paths:
+  windows_dir: data/windows
+  targets_csv: data/targets/dsp_targets.csv
+  checkpoints: checkpoints
