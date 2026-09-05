@@ -4,8 +4,7 @@ import numpy as np
 import pandas as pd
 import torch
 from torch.utils.data import DataLoader
-from scipy.stats import spearmanrs
-
+from scipy.stats import spearmanr
 from src.students.datasets import WindowDataset, TARGETS
 from src.students.train import build_model
 
