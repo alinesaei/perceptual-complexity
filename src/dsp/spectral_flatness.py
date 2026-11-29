@@ -1,5 +1,3 @@
-"""Spectral Flatness: geometric/arithmetic mean ratio of the power spectrum,
-averaged over frames (Peeters 2011)."""
 import numpy as np
 import librosa
 
