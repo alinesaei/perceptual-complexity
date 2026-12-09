@@ -1,0 +1,19 @@
+# Students trained on the descriptors selected in Phase 3 (LASSO / CV against human ratings)
+audio:
+  sample_rate: 24000
+  window_seconds: 10.24
+
+train:
+  batch_size: 8
+  lr: 1.0e-5
+  epochs: 15
+  weight_decay: 0.01
+  targets: [spectral_flatness, spectral_contrast, ioi_entropy, syncopation]
+  log_targets: [spectral_flatness]      # skewed ratio measures -> log before z-scoring
+  normalize_targets: true
+
+paths:
+  windows_dir: data/windows
+  targets_csv: data/targets/selected_targets.csv
+  checkpoints: checkpoints
+  tag: selected                         # checkpoints saved as <model>_selected_best.pt

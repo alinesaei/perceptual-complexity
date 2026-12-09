@@ -1,7 +1,6 @@
 import argparse
 import re
 from pathlib import Path
-
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -12,7 +11,8 @@ from scipy.stats import spearmanr, rankdata, t as t_dist
 DIMS = ["rhythm", "texture", "overall"]
 DESC = ["pulse_clarity", "event_density", "spectral_flatness"]
 LABEL = {"pulse_clarity": "Pulse clarity", "event_density": "Event density",
-         "spectral_flatness": "Spectral flatness"}
+         "spectral_flatness": "Spectral flatness", "spectral_contrast": "Spectral contrast",
+         "ioi_entropy": "IOI entropy", "syncopation": "Syncopation"}
 LOOP_QS = {"Q1": "rhythm", "Q2": "texture", "Q3": "overall"}
 TIMING = "Q7_Page Submit"
 CLIP_S, MAX_SKIPS = 10.2, 5
@@ -25,8 +25,6 @@ plt.rcParams.update({
     "axes.grid": True, "grid.color": GRID, "axes.spines.top": False,
     "axes.spines.right": False, "axes.axisbelow": True, "font.size": 10})
 
-
-# ------------------------------------------------------------------ data
 def load_ratings(export, loop_path):
     raw = pd.read_csv(export, skiprows=[1, 2], dtype=str)
     done = raw[(raw.get("DistributionChannel", "") != "preview") & (raw["Finished"] == "1")]
@@ -61,8 +59,6 @@ def split_half(R, dim, n=500, seed=0):
         out.append(2 * r / (1 + r))
     return float(np.mean(out))
 
-
-# ------------------------------------------------------------- statistics
 def boot_ci(x, y, n=5000, seed=1):
     rng = np.random.default_rng(seed)
     x, y = np.asarray(x), np.asarray(y)
@@ -74,7 +70,6 @@ def boot_ci(x, y, n=5000, seed=1):
 
 
 def boot_diff(h, a, b, n=5000, seed=2):
-    """CI and two-sided p for rho(h,a) - rho(h,b), resampling clips."""
     rng = np.random.default_rng(seed)
     h, a, b = map(np.asarray, (h, a, b))
     d = []
@@ -105,7 +100,6 @@ def partial_spearman(x, y, z):
     return np.corrcoef(resid(rx), resid(ry))[0, 1]
 
 
-# ------------------------------------------------------------------ main
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--export", default="data/survey/qualtrics_export.csv")
@@ -113,8 +107,14 @@ def main():
     ap.add_argument("--stimuli", default="data/survey/stimuli.csv")
     ap.add_argument("--ast", default="data/survey/model_predictions_ast.csv")
     ap.add_argument("--mert", default="data/survey/model_predictions_mert.csv")
+    ap.add_argument("--extra", default="data/targets/extra_targets.csv",
+                    help="extra DSP descriptors per file (used if present)")
     ap.add_argument("--out_dir", default="data/survey/comparison")
+    ap.add_argument("--zscore", action="store_true",
+                    help="z-score each listener's ratings before averaging per clip")
     args = ap.parse_args()
+    if args.zscore:
+        args.out_dir = args.out_dir.rstrip("/") + "_zscore"
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     lines = []
@@ -125,9 +125,25 @@ def main():
         f"{(skips > MAX_SKIPS).sum()} excluded (skipped >{MAX_SKIPS} clips) "
         f"-> {R.participant.nunique()} used, {len(R)} ratings")
 
-    st = pd.read_csv(args.stimuli).set_index("stim_id")
+    if args.zscore:
+        for d in DIMS:
+            g = R.groupby("participant")[d]
+            R[d] = ((R[d] - g.transform("mean")) / g.transform("std").replace(0, np.nan)).fillna(0)
+        say("Ratings z-scored per listener before averaging")
+
+    st = pd.read_csv(args.stimuli)
+    if Path(args.extra).exists():
+        ex = pd.read_csv(args.extra)
+        st = st.merge(ex[[c for c in ex.columns if c == "file" or c not in st.columns]],
+                      on="file", how="left")
+    st = st.set_index("stim_id")
     ast = pd.read_csv(args.ast).set_index("stim_id").add_prefix("AST_")
     mert = pd.read_csv(args.mert).set_index("stim_id").add_prefix("MERT_")
+    # descriptors = those both models predict and the DSP table has
+    global DESC
+    DESC = [c[len("AST_pred_"):] for c in ast.columns if c.startswith("AST_pred_")
+            and f"MERT_{c[4:]}" in mert.columns and c[len("AST_pred_"):] in st.columns]
+    say("Descriptors compared: " + ", ".join(DESC))
     clip = (R.groupby("stim_id")[DIMS].mean()
             .join(st[DESC + ["genre"]])
             .join(ast[[f"AST_pred_{d}" for d in DESC]])
@@ -190,6 +206,28 @@ def main():
                 f"bootstrap 95% CI [{lo:+.3f},{hi:+.3f}] p={pb:.3f} | Williams t={tw:+.2f} p={pw:.3f}")
 
     # --- do the students capture anything beyond DSP flatness?
+    # --- all descriptors combined (cross-validated linear regression)
+    if len(DESC) > 1:
+        from sklearn.linear_model import LinearRegression
+        from sklearn.model_selection import KFold
+        def cv_combo(X, y, reps=20):
+            vals = []
+            for r in range(reps):
+                pred = np.empty(len(y))
+                for tr, te in KFold(5, shuffle=True, random_state=r).split(X):
+                    pred[te] = LinearRegression().fit(X[tr], y[tr]).predict(X[te])
+                vals.append(spearmanr(pred, y)[0])
+            return np.mean(vals), np.std(vals)
+        say(f"\nAll {len(DESC)} descriptors combined (linear regression, 5-fold CV x 20; "
+            "CV rho with human rating):")
+        for dim in DIMS:
+            parts = []
+            for src in ["DSP", "AST", "MERT"]:
+                X = np.column_stack([rankdata(preds[(src, d)]) for d in DESC])
+                m, sd = cv_combo(X, clip[dim].values)
+                parts.append(f"{src} {m:.2f} (sd {sd:.2f})")
+            say(f"  human {dim:8s} " + "   ".join(parts))
+
     say("\nPartial correlation with human overall, controlling for DSP spectral flatness:")
     for (src, d), x in preds.items():
         if src == "DSP" and d == "spectral_flatness":
@@ -206,7 +244,7 @@ def main():
     (out / "results.txt").write_text("\n".join(lines) + "\n")
 
     # --- figure 1: correlations with human overall, grouped by descriptor
-    fig, ax = plt.subplots(figsize=(9, 4.6))
+    fig, ax = plt.subplots(figsize=(9, 1.2 + 1.1 * len(DESC)))
     y0 = 0
     yt, yl = [], []
     for d in DESC:
