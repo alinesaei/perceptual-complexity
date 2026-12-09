@@ -14,11 +14,13 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.tree import DecisionTreeRegressor, export_text
 
-from src.analysis.compare_models import load_ratings
+from src.analysis.compare_models import load_ratings, split_half
 
 DIMS = ["overall", "rhythm", "texture"]
 DESC = ["pulse_clarity", "event_density", "spectral_flatness",
-        "syncopation", "ioi_entropy", "spectral_contrast", "mfcc_variance"]
+        "syncopation", "ioi_entropy", "spectral_contrast", "mfcc_variance",
+        "tempo", "spectral_centroid", "spectral_bandwidth", "chroma_entropy", "spectral_change"]
+MAX_SUBSET = 4          # exhaustive search over all subsets up to this size
 N_REPEATS, N_SPLITS = 20, 5
 
 INK2, GRID, SURFACE, ACCENT = "#52514e", "#e4e3df", "#ffffff", "#2a78d6"
@@ -61,27 +63,49 @@ def main():
     ap.add_argument("--stimuli", default="data/survey/stimuli.csv")
     ap.add_argument("--extra", default="data/targets/extra_targets.csv")
     ap.add_argument("--out_dir", default="data/survey/selection")
+    ap.add_argument("--zscore", action="store_true",
+                    help="z-score each listener's ratings before averaging per clip")
+    ap.add_argument("--descriptors", nargs="+", default=None,
+                    help="subset of descriptors to use (default: all available)")
     args = ap.parse_args()
+    global DESC
+    if args.descriptors:
+        DESC = args.descriptors
+    if args.zscore:
+        args.out_dir = args.out_dir.rstrip("/") + "_zscore"
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     lines = []
     say = lambda s="": (print(s), lines.append(s))
 
     _, R, _ = load_ratings(args.export, args.loop)
+    rel_raw = {d: split_half(R, d, n=200) for d in DIMS}
+    if args.zscore:
+        for d in DIMS:
+            g = R.groupby("participant")[d]
+            sd = g.transform("std").replace(0, np.nan)
+            R[d] = ((R[d] - g.transform("mean")) / sd).fillna(0)   # constant raters -> 0
+        rel_z = {d: split_half(R, d, n=200) for d in DIMS}
     st = pd.read_csv(args.stimuli)
     ex = pd.read_csv(args.extra)
     st = st.merge(ex, on="file", how="left")
+    DESC[:] = [d for d in DESC if d in st.columns]
     clip = R.groupby("stim_id")[DIMS].mean().join(st.set_index("stim_id")[DESC + ["genre"]])
     # skewed, strictly positive descriptors -> log scale for the linear models
     feats = clip[DESC].copy()
     for c in ["spectral_flatness", "mfcc_variance"]:
-        feats[c] = np.log10(feats[c] + 1e-6)
+        if c in feats:
+            feats[c] = np.log10(feats[c] + 1e-6)
     missing = feats.isna().sum()
     if missing.any():
         say("Missing descriptor values filled with the median: " +
             ", ".join(f"{k} ({v})" for k, v in missing[missing > 0].items()))
         feats = feats.fillna(feats.median())
-    say(f"Clips: {len(clip)} | listeners: {R.participant.nunique()} | descriptors: {len(DESC)}")
+    say(f"Clips: {len(clip)} | listeners: {R.participant.nunique()} | descriptors: {len(DESC)}"
+        f" | ratings: {'z-scored per listener' if args.zscore else 'raw 1-7'}")
+    say("Reliability of clip means (raw): " + ", ".join(f"{d} {rel_raw[d]:.2f}" for d in DIMS))
+    if args.zscore:
+        say("Reliability of clip means (z-scored): " + ", ".join(f"{d} {rel_z[d]:.2f}" for d in DIMS))
 
     # ---- 1. univariate
     rows = []
@@ -131,18 +155,18 @@ def main():
 
         # ---- 4. all subsets
         res = []
-        for k in range(1, len(DESC) + 1):
+        for k in range(1, min(MAX_SUBSET, len(DESC)) + 1):
             for combo in itertools.combinations(range(len(DESC)), k):
                 r, s = cv_rho(lambda: LinearRegression(), X[:, combo], y, n_repeats=5)
                 res.append({"descriptors": " + ".join(DESC[i] for i in combo), "k": k, "cv_rho": r, "sd": s})
         S = pd.DataFrame(res).sort_values("cv_rho", ascending=False)
         S.to_csv(out / f"subsets_{dim}.csv", index=False)
         best_single = S[S.k == 1].iloc[0]
-        say(f"4. ALL {len(S)} SUBSETS (linear regression, CV rho). Top 5:")
+        say(f"4. ALL {len(S)} SUBSETS of up to {MAX_SUBSET} descriptors (linear regression, CV rho). Top 5:")
         for _, r in S.head(5).iterrows():
             say(f"     {r.cv_rho:.2f}  [{int(r.k)}]  {r.descriptors}")
         say(f"   best single descriptor: {best_single.descriptors} ({best_single.cv_rho:.2f}); "
-            f"best per size: " + ", ".join(f"k={k}: {S[S.k == k].cv_rho.max():.2f}" for k in range(1, len(DESC) + 1)))
+            f"best per size: " + ", ".join(f"k={k}: {S[S.k == k].cv_rho.max():.2f}" for k in sorted(S.k.unique())))
 
         # ---- 5. decision tree
         rho_t, sd_t = cv_rho(lambda: DecisionTreeRegressor(max_depth=2, min_samples_leaf=8, random_state=0), X, y)
@@ -154,14 +178,14 @@ def main():
     (out / "results.txt").write_text("\n".join(lines) + "\n")
 
     # ---- figures
-    fig, ax = plt.subplots(figsize=(9, 4.2))
+    fig, ax = plt.subplots(figsize=(12, 4.2))
     w = 0.26
     cols = {"overall": ACCENT, "rhythm": "#eb6834", "texture": "#1baf7a"}
     for i, dim in enumerate(DIMS):
         ax.bar(np.arange(len(DESC)) + (i - 1) * w, piv[dim].values, width=w, color=cols[dim],
                label=dim, edgecolor=SURFACE, linewidth=1.5)
     ax.axhline(0, color=INK2, lw=0.8)
-    ax.set_xticks(range(len(DESC)), [d.replace("_", "\n") for d in DESC], fontsize=9)
+    ax.set_xticks(range(len(DESC)), [d.replace("_", "\n") for d in DESC], fontsize=8)
     ax.set_ylabel("Spearman ρ with mean human rating")
     ax.set_title("Each descriptor alone vs. perceived complexity", fontweight="bold")
     ax.legend(frameon=False)
@@ -169,11 +193,11 @@ def main():
     fig.tight_layout()
     fig.savefig(out / "fig_univariate.png", dpi=180)
 
-    fig, ax = plt.subplots(figsize=(9, 4))
+    fig, ax = plt.subplots(figsize=(12, 4))
     for i, dim in enumerate(DIMS):
         ax.bar(np.arange(len(DESC)) + (i - 1) * w, lasso_freq[dim] * 100, width=w, color=cols[dim],
                label=dim, edgecolor=SURFACE, linewidth=1.5)
-    ax.set_xticks(range(len(DESC)), [d.replace("_", "\n") for d in DESC], fontsize=9)
+    ax.set_xticks(range(len(DESC)), [d.replace("_", "\n") for d in DESC], fontsize=8)
     ax.set_ylabel("% of CV folds where LASSO keeps it")
     ax.set_ylim(0, 105)
     ax.set_title("Which descriptors LASSO selects (5-fold CV × 20 repeats)", fontweight="bold")

@@ -1,35 +1,3 @@
-"""Complementary DSP descriptors (Phase 3 of the proposal).
-
-Descriptors in addition to pulse clarity, event density and spectral flatness.
-
-Proposal set (complementary descriptors):
-
-  syncopation        share of onset energy on off-beat 16th positions of a tracked
-                     beat grid (0 = all energy on beats, higher = more off-beat)
-  ioi_entropy        Shannon entropy (bits) of the inter-onset-interval histogram
-                     (higher = less regular timing)
-  spectral_contrast  mean spectral contrast over octave bands and frames
-                     (peak-vs-valley difference; higher = clearer, sparser spectrum)
-  mfcc_variance      mean over MFCC 1-12 of their variance over time
-                     (higher = timbre changes more within the window)
-
-Added from participants' open answers ("speed", "number of instruments"):
-  tempo              estimated tempo in BPM (beat tracker; octave errors possible)
-  spectral_centroid  mean spectral centroid in Hz (brightness)
-  spectral_bandwidth mean spectral bandwidth in Hz (how widely energy is spread)
-  chroma_entropy     mean entropy (bits) of the normalised chroma per frame
-                     (higher = more different pitch classes sounding at once)
-  spectral_change    mean cosine distance between mel spectra 0.5 s apart
-                     (higher = the sound changes more over the window)
-
-Usage (local, from the repo root):
-    # only the 95 survey clips (fast, for descriptor selection)
-    python -m src.dsp.extra_descriptors --only data/survey/stimuli.csv
-    # all windows (needed later to retrain the students on new targets)
-    python -m src.dsp.extra_descriptors
-
-Output: data/targets/extra_targets.csv  (file + the four descriptors)
-"""
 import argparse
 from pathlib import Path
 
@@ -107,7 +75,7 @@ def chroma_entropy(y, sr):
 def spectral_change(y, sr):
     m = librosa.feature.melspectrogram(y=y, sr=sr, n_fft=N_FFT, hop_length=HOP, n_mels=64)
     m = np.log1p(m)
-    lag = max(1, int(0.5 * sr / HOP))                   # compare frames 0.5 s apart
+    lag = max(1, int(0.5 * sr / HOP))
     a, b = m[:, :-lag], m[:, lag:]
     num = (a * b).sum(axis=0)
     den = np.linalg.norm(a, axis=0) * np.linalg.norm(b, axis=0) + 1e-12
@@ -139,7 +107,7 @@ def main():
         try:
             y, sr = librosa.load(Path(args.windows_dir) / f, sr=SR, mono=True)
             rows.append({"file": f, **{k: fn(y, sr) for k, fn in FUNCS.items()}})
-        except Exception as e:                          # corrupt / unreadable file
+        except Exception as e:
             failed.append((f, str(e)))
 
     out = Path(args.out)
